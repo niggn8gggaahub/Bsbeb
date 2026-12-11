@@ -1,0 +1,303 @@
+local Players = game:GetService("Players")
+local RunService = game:GetService("RunService")
+local TweenService = game:GetService("TweenService")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local Debris = game:GetService("Debris")
+
+local player = Players.LocalPlayer
+local playerGui = player:WaitForChild("PlayerGui")
+local camera = workspace.CurrentCamera
+
+-- CONFIGURATION
+local COOLDOWN = 2.5
+local LOCK_ON_RANGE = 30
+local LUNGE_SPEED = 55
+local JUMP_POWER = 38
+local SPIN_DURATION = 0.5
+local KICK_FORCE = 70
+
+-- STATE VARIABLES
+local isKicking = false
+local onCooldown = false
+
+-- AUTO-DETECT HALF PUNCH SERVER REMOTES (SO RAGDOLL/DAMAGE REPLICATES TO OTHER PLAYERS)
+local function triggerHalfPunchRemote(targetChar, hitPart, knockbackDir)
+	for _, obj in ipairs(ReplicatedStorage:GetDescendants()) do
+		if obj:IsA("RemoteEvent") then
+			local lowerName = obj.Name:lower()
+			if lowerName:find("punch") or lowerName:find("hit") or lowerName:find("ragdoll") or lowerName:find("combat") or lowerName:find("damage") or lowerName:find("kick") then
+				pcall(function()
+					obj:FireServer(targetChar, hitPart, knockbackDir * KICK_FORCE)
+				end)
+				pcall(function()
+					obj:FireServer(targetChar:FindFirstChildOfClass("Humanoid"), knockbackDir * KICK_FORCE)
+				end)
+			end
+		end
+	end
+
+	-- Also check inside character tools/scripts in case Half Punch stores remotes inside the Punch tool
+	local char = player.Character
+	if char then
+		for _, obj in ipairs(char:GetDescendants()) do
+			if obj:IsA("RemoteEvent") then
+				pcall(function()
+					obj:FireServer(targetChar, hitPart, knockbackDir * KICK_FORCE)
+				end)
+			end
+		end
+	end
+end
+
+-- CREATE MOBILE-FRIENDLY MOVABLE UI (SPAWNS IN CENTER)
+local function createUI()
+	local existingGui = playerGui:FindFirstChild("SpinKickGui")
+	if existingGui then existingGui:Destroy() end
+
+	local screenGui = Instance.new("ScreenGui")
+	screenGui.Name = "SpinKickGui"
+	screenGui.ResetOnSpawn = false
+	screenGui.IgnoreGuiInset = true
+	screenGui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
+	screenGui.Parent = playerGui
+
+	local button = Instance.new("TextButton")
+	button.Name = "SpinKickBtn"
+	button.Size = UDim2.new(0, 140, 0, 56) -- Larger touch target for mobile thumbs
+	button.AnchorPoint = Vector2.new(0.5, 0.5)
+	button.Position = UDim2.new(0.5, 0, 0.5, 0) -- Spawns in exact middle of screen
+	button.BackgroundColor3 = Color3.fromRGB(25, 25, 25)
+	button.BackgroundTransparency = 0.15
+	button.BorderSizePixel = 2
+	button.BorderColor3 = Color3.fromRGB(255, 255, 255)
+	button.TextColor3 = Color3.fromRGB(255, 255, 255)
+	button.Font = Enum.Font.GothamBold
+	button.TextSize = 14
+	button.TextWrapped = true
+	button.Text = "360 kick by pasko747"
+	button.AutoButtonColor = true
+	button.Active = true
+	button.Parent = screenGui
+
+	local corner = Instance.new("UICorner")
+	corner.CornerRadius = UDim.new(0, 10)
+	corner.Parent = button
+
+	return button
+end
+
+local actionButton = createUI()
+
+-- FIND CLOSEST TARGET WITHIN RANGE (PLAYERS + TEST DUMMIES)
+local function getClosestTarget(rootPart)
+	local closestChar = nil
+	local shortestDistance = LOCK_ON_RANGE
+
+	-- Check all other players first
+	for _, otherPlayer in ipairs(Players:GetPlayers()) do
+		if otherPlayer ~= player and otherPlayer.Character then
+			local targetChar = otherPlayer.Character
+			local targetHum = targetChar:FindFirstChildOfClass("Humanoid")
+			local targetHead = targetChar:FindFirstChild("Head")
+
+			if targetHum and targetHum.Health > 0 and targetHead then
+				local distance = (targetHead.Position - rootPart.Position).Magnitude
+				if distance < shortestDistance then
+					shortestDistance = distance
+					closestChar = targetChar
+				end
+			end
+		end
+	end
+
+	-- Fallback: Check workspace NPCs/Dummies if no real players are in range
+	if not closestChar then
+		for _, model in ipairs(workspace:GetChildren()) do
+			if model:IsA("Model") and model ~= player.Character then
+				local targetHum = model:FindFirstChildOfClass("Humanoid")
+				local targetHead = model:FindFirstChild("Head")
+				if targetHum and targetHum.Health > 0 and targetHead then
+					local distance = (targetHead.Position - rootPart.Position).Magnitude
+					if distance < shortestDistance then
+						shortestDistance = distance
+						closestChar = model
+					end
+				end
+			end
+		end
+	end
+
+	return closestChar
+end
+
+-- HIT EFFECT (HALF PUNCH STYLE BURST)
+local function createHitEffect(position)
+	local part = Instance.new("Part")
+	part.Anchored = true
+	part.CanCollide = false
+	part.Transparency = 0.2
+	part.Color = Color3.fromRGB(255, 255, 255)
+	part.Material = Enum.Material.Neon
+	part.Size = Vector3.new(1, 1, 1)
+	part.Shape = Enum.PartType.Ball
+	part.Position = position
+	part.Parent = workspace
+
+	local tween = TweenService:Create(part, TweenInfo.new(0.25, Enum.EasingStyle.Quad, Enum.EasingDirection.Out), {
+		Size = Vector3.new(6.5, 6.5, 6.5),
+		Transparency = 1
+	})
+	tween:Play()
+	Debris:AddItem(part, 0.3)
+end
+
+-- EXTEND RIGHT LEG OUTWARD DURING SPIN (WORKS WITHOUT EXTERNAL ANIMATION IDS)
+local function setKickLegPose(character, active)
+	-- R6 Support
+	local torso = character:FindFirstChild("Torso")
+	if torso then
+		local rightHip = torso:FindFirstChild("Right Hip")
+		if rightHip and rightHip:IsA("Motor6D") then
+			if active then
+				rightHip.Transform = CFrame.Angles(0, 0, math.rad(85))
+			else
+				rightHip.Transform = CFrame.new()
+			end
+		end
+	end
+
+	-- R15 Support
+	local rightUpperLeg = character:FindFirstChild("RightUpperLeg")
+	if rightUpperLeg then
+		local rightHip = rightUpperLeg:FindFirstChild("RightHip")
+		if rightHip and rightHip:IsA("Motor6D") then
+			if active then
+				rightHip.Transform = CFrame.Angles(math.rad(85), 0, math.rad(-25))
+			else
+				rightHip.Transform = CFrame.new()
+			end
+		end
+	end
+end
+
+-- MAIN 360 SPIN KICK FUNCTION
+local function performSpinKick()
+	if isKicking or onCooldown then return end
+
+	local character = player.Character
+	if not character then return end
+
+	local humanoid = character:FindFirstChildOfClass("Humanoid")
+	local rootPart = character:FindFirstChild("HumanoidRootPart")
+	if not humanoid or not rootPart or humanoid.Health <= 0 then return end
+
+	isKicking = true
+	onCooldown = true
+	actionButton.Text = "Spinning..."
+	actionButton.BackgroundColor3 = Color3.fromRGB(80, 80, 80)
+
+	-- Lock onto the closest target at the start of the move
+	local targetChar = getClosestTarget(rootPart)
+	local targetHead = targetChar and targetChar:FindFirstChild("Head")
+	local targetHum = targetChar and targetChar:FindFirstChildOfClass("Humanoid")
+	local targetRoot = targetChar and targetChar:FindFirstChild("HumanoidRootPart")
+
+	-- Save original camera type so we can restore it cleanly after the kick
+	local originalCameraType = camera.CameraType
+	if targetHead then
+		camera.CameraType = Enum.CameraType.Scriptable
+	end
+
+	humanoid.AutoRotate = false
+	humanoid:ChangeState(Enum.HumanoidStateType.Jumping)
+
+	local initialDirection = rootPart.CFrame.LookVector
+	if targetHead then
+		initialDirection = (targetHead.Position - rootPart.Position).Unit
+	end
+
+	-- Apply upward jump and initial forward velocity
+	local bodyVel = Instance.new("BodyVelocity")
+	bodyVel.MaxForce = Vector3.new(1e5, 1e5, 1e5)
+	bodyVel.Velocity = (initialDirection * LUNGE_SPEED) + Vector3.new(0, JUMP_POWER, 0)
+	bodyVel.Parent = rootPart
+
+	local hasHitTarget = false
+
+	-- STRICT LEG-TO-HEAD COLLISION DETECTION
+	local limbConnections = {}
+	local legLimbs = {"RightFoot", "RightLowerLeg", "RightUpperLeg", "Right Leg", "LeftFoot", "LeftLowerLeg", "LeftUpperLeg", "Left Leg"}
+
+	local function checkHeadHit(limb)
+		if not isKicking or hasHitTarget then return end
+		if not targetChar or not targetHead or not targetHum or not targetRoot then return end
+		if targetHum.Health <= 0 then return end
+
+		-- Check exact distance from kicking leg/foot to the locked-on target's Head
+		local distToHead = (limb.Position - targetHead.Position).Magnitude
+		if distToHead <= 3.5 then
+			hasHitTarget = true
+
+			local kickDir = (targetHead.Position - rootPart.Position).Unit
+			local knockbackVel = (kickDir + Vector3.new(0, 0.4, 0)).Unit * KICK_FORCE
+
+			-- Fire Half Punch remotes if present
+			triggerHalfPunchRemote(targetChar, targetHead, kickDir)
+
+			-- Apply local physics knockback & ragdoll stun
+			targetRoot.AssemblyLinearVelocity = knockbackVel
+			targetHum.PlatformStand = true
+			task.delay(1.3, function()
+				if targetHum then targetHum.PlatformStand = false end
+			end)
+
+			createHitEffect(targetHead.Position)
+		end
+	end
+
+	for _, limbName in ipairs(legLimbs) do
+		local limb = character:FindFirstChild(limbName)
+		if limb then
+			local conn = limb.Touched:Connect(function(hit)
+				if targetHead and (hit == targetHead or hit.Parent == targetChar) then
+					checkHeadHit(limb)
+				end
+			end)
+			table.insert(limbConnections, conn)
+		end
+	end
+
+	-- EXECUTE 360 SPIN + CAMERA LOCK-ON + HOMING FLIGHT
+	local elapsed = 0
+	local spinConnection
+	spinConnection = RunService.RenderStepped:Connect(function(dt)
+		elapsed += dt
+		local alpha = math.clamp(elapsed / SPIN_DURATION, 0, 1)
+
+		-- Extend leg out into a high kick pose
+		setKickLegPose(character, true)
+
+		local currentDir = initialDirection
+
+		if targetHead and targetHum and targetHum.Health > 0 then
+			local toHead = targetHead.Position - rootPart.Position
+			if toHead.Magnitude > 0.5 then
+				currentDir = toHead.Unit
+			end
+
+			-- Smoothly lock camera behind the player looking directly at the target's head
+			local camOffset = (-currentDir * 10) + Vector3.new(0, 3.5, 0)
+			local desiredCamCFrame = CFrame.lookAt(rootPart.Position + camOffset, targetHead.Position)
+			camera.CFrame = camera.CFrame:Lerp(desiredCamCFrame, 0.35)
+
+			-- Continuously check distance from legs to target's head every frame
+			for _, limbName in ipairs(legLimbs) do
+				local limb = character:FindFirstChild(limbName)
+				if limb then
+					checkHeadHit(limb)
+				end
+			end
+		end
+
+		if bodyVel.Parent then
+			local verticalBoost = (1 - alpha) * (JUMP_POWER * 0.45)
